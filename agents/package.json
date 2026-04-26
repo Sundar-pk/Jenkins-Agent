@@ -1,0 +1,23 @@
+{
+    "name": "jenkins-llm-agents",
+    "version": "1.0.0",
+    "main": "agent1.js",
+    "author":"Meenakshi Sundaram",
+    "license":"MIT",
+    "description":"A set of Jenkins LLM agents for automating tasks",
+    "keywords":["jenkins","llm","agents","automation"],
+    "repository":{
+      "type":"git",
+      "url":"https://github.com/Sundar-pk/Jenkins-Agent"
+    },
+    "bugs":{
+      "url":"https://github.com/Sundar-pk/Jenkins-Agent/issues"
+    },
+    "homepage":"https://github.com/Sundar-pk/Jenkins-Agent#readme",
+    "type": "module",
+    "dependencies": {
+      "axios": "^1.7.0",
+      "yargs": "^17.7.2",
+      "glob": "^10.3.0"
+    }
+  }

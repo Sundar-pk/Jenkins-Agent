@@ -1,0 +1,169 @@
+pipeline {
+    agent any
+
+    environment {
+        // Framework / app type detection (simplified)
+        PROJECT_TYPE = '' // will be set dynamically
+
+        // LLM config (sample – real values via Jenkins credentials)
+        LLM_BASE_URL  = 'https://company-llm.internal/api'
+        LLM_MODEL     = 'org-code-model'
+        LLM_MAX_TOKENS = '2048'
+        LLM_TEMPERATURE = '0.2'
+
+        // Key injected via Jenkins credentials (see section 3)
+        LLM_API_KEY = credentials('LLM_API_KEY_CRED_ID')
+    }
+
+    options {
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+
+                script {
+                    // Simple heuristic: if package.json contains "framework" or similar
+                    def pkgFile = readFile('package.json')
+                    if (pkgFile.contains('"type": "framework"')) {
+                        env.PROJECT_TYPE = 'framework'
+                    } else {
+                        env.PROJECT_TYPE = 'webapp'
+                    }
+                    echo "Detected PROJECT_TYPE = ${env.PROJECT_TYPE}"
+                }
+
+                // Install Node dependencies for agents
+                sh '''
+                  if [ -f agents/package.json ]; then
+                    cd agents && npm install
+                  fi
+                '''
+            }
+        }
+
+        stage('Build & Package with Agent 1') {
+            steps {
+                script {
+                    // Define steps to run, depending on project type
+                    def buildCommands = []
+                    if (env.PROJECT_TYPE == 'framework') {
+                        buildCommands = [
+                            "npm install",
+                            "npm run build:framework",
+                            "npm run package:framework"
+                        ]
+                    } else {
+                        buildCommands = [
+                            "npm install",
+                            "npm run build",
+                            "npm run package"
+                        ]
+                    }
+
+                    // Run with AI-assisted retry (Agent 1)
+                    runWithLLMAssist(buildCommands, 3)
+                }
+            }
+        }
+
+        stage('Deploy (if applicable)') {
+            when {
+                expression { env.PROJECT_TYPE == 'framework' }
+            }
+            steps {
+                script {
+                    def deployCommands = [
+                        "npm run publish:artifactory"
+                    ]
+                    runWithLLMAssist(deployCommands, 3)
+                }
+            }
+        }
+
+        stage('Tests with Agent 2 (intelligent prioritization)') {
+            steps {
+                script {
+                    // Obtain changed files since last successful build
+                    // Fallback to HEAD~1 if previous success is not available
+                    def fromCommit = env.GIT_PREVIOUS_SUCCESSFUL_COMMIT ?: 'HEAD~1'
+                    sh """
+                      git diff --name-only ${fromCommit} HEAD > .changed_files.txt || true
+                    """
+
+                    // Run Agent 2 to compute priority test list
+                    sh '''
+                      cd agents
+                      node intelligent-test-suite-agent.js \
+                        --changed-files ../.changed_files.txt \
+                        --all-tests-glob "../tests/**/*.spec.js" \
+                        --output-priority-tests ../.priority_tests.txt
+                    '''
+
+                    // Read priority tests (may be empty)
+                    def priorityTests = ""
+                    if (fileExists('.priority_tests.txt')) {
+                        priorityTests = readFile('.priority_tests.txt').trim()
+                    }
+
+                    if (priorityTests) {
+                        echo "Running priority tests first:"
+                        echo priorityTests
+                        sh """
+                          xargs -a .priority_tests.txt -r npx mocha --reporter spec
+                        """
+                    } else {
+                        echo "No specific priority tests identified by Agent 2. Skipping priority run."
+                    }
+
+                    echo "Running full test suite..."
+                    sh "npx mocha 'tests/**/*.spec.js' --reporter spec"
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: '.changed_files.txt,.priority_tests.txt', allowEmptyArchive: true
+        }
+    }
+}
+
+// --- Shared helper using Agent 1 -----------------------------
+def runWithLLMAssist(List commands, int maxRetries) {
+    int attempt = 1
+    while (attempt <= maxRetries) {
+        echo "Attempt ${attempt}/${maxRetries} for commands: ${commands}"
+        try {
+            for (cmd in commands) {
+                sh """
+                  set -o pipefail
+                  (${cmd}) 2>&1 | tee build_log_attempt_${attempt}.log
+                """
+            }
+            echo "Commands succeeded on attempt ${attempt}"
+            return
+        } catch (err) {
+            echo "Attempt ${attempt} failed: ${err}"
+            if (attempt >= maxRetries) {
+                error "Build failed after ${maxRetries} attempts. See logs for details."
+            }
+
+            // Call Agent 1 to auto-fix based on the latest log
+            echo "Invoking Agent 1 to attempt automated fix (attempt ${attempt})..."
+            sh """
+              cd agents
+              node self-heal-agent.js \
+                --log-file ../build_log_attempt_${attempt}.log \
+                --workspace-root .. \
+                --attempt ${attempt} \
+                --max-attempts ${maxRetries}
+            """
+            attempt++
+        }
+    }
+}
